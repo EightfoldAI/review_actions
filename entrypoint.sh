@@ -42,14 +42,38 @@ AUTH_HEADER="Authorization: token ${GITHUB_TOKEN}"
 # workflow. A label added with GITHUB_TOKEN starts no workflow, so it is started with
 # workflow_dispatch, which GITHUB_TOKEN may trigger (needs `actions: write`). Never fails
 # the action.
-ci_k8s_request() {  # ci_k8s_request <workflow file>: start a CI k8s run of this PR
+ci_k8s_request() {  # ci_k8s_request <workflow file> [ef_region]: start a CI k8s run of this PR
   [[ "${CI_K8S_TRIGGER:-false}" == "true" ]] || return 0
-  local ref
+  local ref inputs
   ref=$(jq -r '.repository.default_branch // "master"' "$GITHUB_EVENT_PATH")
-  curl -sSL -o /dev/null -w "dispatch $1: HTTP %{http_code}\n" \
+  # ef_region: dev-us runs in the dev region (the workflow's dev job); none: us-west-2.
+  inputs="\"pr\":\"${number}\"${2:+,\"ef_region\":\"$2\"}"
+  curl -sSL -o /dev/null -w "dispatch $1 ${2:-us-west-2}: HTTP %{http_code}\n" \
     -H "${AUTH_HEADER}" -H "${API_HEADER}" -X POST -H "Content-Type: application/json" \
-    -d "{\"ref\":\"${ref}\",\"inputs\":{\"pr\":\"${number}\"}}" \
+    -d "{\"ref\":\"${ref}\",\"inputs\":{${inputs}}}" \
     "${URI}/repos/${GITHUB_REPOSITORY}/actions/workflows/${1}/dispatches" || true
+}
+
+# Every needs_ci / needs_ci:lite this action adds asks for the dev region's run too
+# (ENG-232724, ENG-233642): its own label, its own dispatch, and its own run that removes the
+# label. As in comment_actions and prepare_pull_request.
+mirror_to_dev() {  # mirror_to_dev <full|lite>: ask for this PR's dev-us run of that mode
+  local dev_label workflow existing
+  if [[ "$1" == "lite" ]]; then
+    dev_label="needs_ci_dev:lite"
+    workflow="ci_k8s_lite.yml"
+  else
+    dev_label="needs_ci_dev"
+    workflow="ci_k8s_full.yml"
+  fi
+  for existing in $labels; do
+    if [[ "$existing" == "$dev_label" ]]; then
+      echo "$dev_label is already present"
+      return 0
+    fi
+  done
+  add_label "$dev_label"
+  ci_k8s_request "$workflow" dev-us
 }
 # --------------------------------------------------------------------------------------
 
@@ -75,6 +99,9 @@ for label in $labels; do
     "needs_ci:${alt_python_version}")
       already_needs_alt_ci=true
       ;;
+    needs_ci_dev|needs_ci_dev:lite)
+      echo "$label is already present"
+      ;;
     *)
       echo "Unknown label $label"
       ;;
@@ -90,6 +117,7 @@ if [[ "$already_needs_ci_lite" == false ]]; then
     echo "Adding label needs_ci:lite"
     add_label "needs_ci:lite"
     ci_k8s_request "ci_k8s_lite.yml"
+    mirror_to_dev lite
   fi
 fi
 
@@ -100,6 +128,7 @@ if [[ "$already_needs_ci" == false ]]; then
     echo "Adding label needs_ci"
     add_label "needs_ci"
     ci_k8s_request "ci_k8s_full.yml"
+    mirror_to_dev full
   fi
 fi
 
